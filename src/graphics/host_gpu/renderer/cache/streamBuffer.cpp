@@ -26,6 +26,8 @@ namespace Libs::Graphics {
 std::atomic<uint64_t> g_sc_buf_device_bytes {0};
 std::atomic<uint64_t> g_sc_buf_host_bytes {0};
 std::atomic<uint64_t> g_sc_img_bytes {0};
+std::atomic<uint64_t> g_sc_pinned_skips {0};
+std::atomic<uint64_t> g_sc_gc_candidates {0};
 
 static uint64_t ScHostBufferThreshold() {
 	static const uint64_t threshold = [] {
@@ -62,6 +64,9 @@ void ScMemoryStatsLog() {
 	            static_cast<double>(g_sc_buf_device_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_buf_host_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_img_bytes.load()) / 1073741824.0);
+	std::printf("SC VRAM   GC: %llu old images examined, %llu kept because the game's texture heap pins them\n",
+	            static_cast<unsigned long long>(g_sc_gc_candidates.exchange(0)),
+	            static_cast<unsigned long long>(g_sc_pinned_skips.exchange(0)));
 	{
 		static const char* kinds[] = {"texture", "target", "depth"};
 		std::vector<std::pair<std::pair<int, int>, std::pair<int64_t, int64_t>>> rows;

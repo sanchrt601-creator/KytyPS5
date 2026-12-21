@@ -36,7 +36,16 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr uint64_t NumFramesBeforeRemoval = 16;
+constexpr uint64_t NumFramesBeforeRemovalDefault = 16;
+// SC: in low-VRAM mode an image whose memory was recycled by the guest is dropped after 2 frames
+// instead of 16: at ~1 fps, 16 frames kept dead render-target aliases alive for many seconds.
+static uint64_t NumFramesBeforeRemoval() {
+	static const uint64_t frames = [] {
+		const char* value = std::getenv("KYTY_LOW_VRAM");
+		return value != nullptr && value[0] == '1' ? uint64_t {2} : NumFramesBeforeRemovalDefault;
+	}();
+	return frames;
+}
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
@@ -812,7 +821,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
-	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval &&
+	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval() &&
 	                            cached.heap_refs.load(std::memory_order_relaxed) == 0u;
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
@@ -2139,6 +2148,8 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void ScMemoryStatsLog();
+extern std::atomic<uint64_t> g_sc_pinned_skips;
+extern std::atomic<uint64_t> g_sc_gc_candidates;
 
 void TextureCache::RunGarbageCollector() {
 	ScMemoryStatsLog();
@@ -2198,7 +2209,9 @@ void TextureCache::RunGarbageCollector() {
 			if (owner == nullptr || !owner->registered || owner->depth_id) {
 				continue;
 			}
+			g_sc_gc_candidates.fetch_add(1, std::memory_order_relaxed);
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
+				g_sc_pinned_skips.fetch_add(1, std::memory_order_relaxed);
 				// Resident heaps sample it without touching it.
 				TouchImage(*owner);
 				continue;
