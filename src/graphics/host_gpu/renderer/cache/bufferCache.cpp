@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
@@ -674,8 +675,13 @@ void BufferCache::RunGarbageCollector() {
 	}
 
 	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
-	const size_t   limit      = aggressive ? 64 : 32;
+	// SC: KYTY_LOW_VRAM=1 -> ages in frames are far too long when the game runs at ~1 fps.
+	static const bool low_vram = [] {
+		const char* value = std::getenv("KYTY_LOW_VRAM");
+		return value != nullptr && value[0] == '1';
+	}();
+	const uint64_t age   = std::min<uint64_t>(low_vram ? (aggressive ? 4 : 16) : (aggressive ? 80 : 160), tick);
+	const size_t   limit = low_vram ? (aggressive ? 256 : 64) : (aggressive ? 64 : 32);
 
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;

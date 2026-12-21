@@ -22,6 +22,7 @@
 #include <array>
 #include <bit>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -2157,6 +2158,29 @@ void TextureCache::RunGarbageCollector() {
 		} else if (pressured) {
 			age       = 80;
 			deletions = 20;
+		}
+		// SC: KYTY_LOW_VRAM=1. Ages are counted in frames, so a game running at 1 fps or less
+		// (long shader stalls) almost never reaches 80-160 frames and VRAM keeps growing past the
+		// card's budget. In low-VRAM mode, evict images unused for a few frames, in larger batches.
+		static const bool low_vram = [] {
+			const char* value = std::getenv("KYTY_LOW_VRAM");
+			const bool  on    = value != nullptr && value[0] == '1';
+			if (on) {
+				Log::WriteToConsoleAndLog("SC low-VRAM mode: aggressive texture/buffer eviction enabled\n");
+			}
+			return on;
+		}();
+		if (low_vram) {
+			if (aggressive) {
+				age       = 2;
+				deletions = 256;
+			} else if (pressured) {
+				age       = 4;
+				deletions = 128;
+			} else {
+				age       = 8;
+				deletions = 32;
+			}
 		}
 		age = std::min(age, tick);
 		std::vector<ImageId> candidates;
