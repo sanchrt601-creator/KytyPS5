@@ -148,6 +148,14 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 }
 
 extern std::atomic<uint64_t> g_sc_img_bytes;
+void ScImageStatsAdd(int format, int kind, int64_t bytes);
+
+// 0 = sampled only (texture), 1 = render target / storage, 2 = depth
+static int ScImageKind(vk::ImageUsageFlags usage) {
+	if (usage & vk::ImageUsageFlagBits::eDepthStencilAttachment) return 2;
+	if (usage & (vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage)) return 1;
+	return 0;
+}
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
@@ -171,6 +179,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		VmaAllocationInfo info {};
 		vmaGetAllocationInfo(allocator, image.allocation, &info);
 		g_sc_img_bytes += info.size;
+		ScImageStatsAdd(static_cast<int>(image_info.format), ScImageKind(image_info.usage),
+		                static_cast<int64_t>(info.size));
 	}
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
@@ -194,6 +204,8 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		VmaAllocationInfo info {};
 		vmaGetAllocationInfo(allocator, image.allocation, &info);
 		g_sc_img_bytes -= info.size;
+		ScImageStatsAdd(static_cast<int>(image.format), ScImageKind(image.usage),
+		                -static_cast<int64_t>(info.size));
 	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;

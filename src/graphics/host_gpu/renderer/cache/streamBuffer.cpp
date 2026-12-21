@@ -6,7 +6,12 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +40,16 @@ static uint64_t ScHostBufferThreshold() {
 	return threshold;
 }
 
+static std::mutex                                       g_sc_img_mutex;
+static std::map<std::pair<int, int>, std::pair<int64_t, int64_t>> g_sc_img_by_format; // bytes, count
+
+void ScImageStatsAdd(int format, int kind, int64_t bytes) {
+	std::lock_guard lock(g_sc_img_mutex);
+	auto& entry = g_sc_img_by_format[{format, kind}];
+	entry.first += bytes;
+	entry.second += bytes >= 0 ? 1 : -1;
+}
+
 void ScMemoryStatsLog() {
 	static auto next = std::chrono::steady_clock::now();
 	const auto  now  = std::chrono::steady_clock::now();
@@ -46,6 +61,25 @@ void ScMemoryStatsLog() {
 	            static_cast<double>(g_sc_buf_device_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_buf_host_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_img_bytes.load()) / 1073741824.0);
+	{
+		static const char* kinds[] = {"texture", "target", "depth"};
+		std::vector<std::pair<std::pair<int, int>, std::pair<int64_t, int64_t>>> rows;
+		{
+			std::lock_guard lock(g_sc_img_mutex);
+			rows.assign(g_sc_img_by_format.begin(), g_sc_img_by_format.end());
+		}
+		std::sort(rows.begin(), rows.end(),
+		          [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+		for (size_t i = 0; i < rows.size() && i < 10; i++) {
+			if (rows[i].second.first <= 0) {
+				break;
+			}
+			std::printf("SC VRAM   images format %d (%s): %.2f GB in %lld images\n",
+			            rows[i].first.first, kinds[rows[i].first.second % 3],
+			            static_cast<double>(rows[i].second.first) / 1073741824.0,
+			            static_cast<long long>(rows[i].second.second));
+		}
+	}
 	std::fflush(stdout);
 }
 
