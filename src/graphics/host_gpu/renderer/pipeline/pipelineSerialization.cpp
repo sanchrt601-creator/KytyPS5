@@ -1,3 +1,4 @@
+#include "common/scProf.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include "common/logging/log.h"
@@ -185,7 +186,11 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	Common::ParallelFor(jobs.size(), [&](size_t i) {
+		ScProf::g_in_warmup = true;
+		jobs[i]();
+		ScProf::g_in_warmup = false;
+	});
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });

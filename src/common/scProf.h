@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ScProf {
 
@@ -36,6 +37,14 @@ struct Timer {
 		g_calls[section].fetch_add(1, std::memory_order_relaxed);
 	}
 };
+
+// SC: true on threads that are rebuilding pipelines from the cache at startup.
+inline thread_local bool g_in_warmup = false;
+
+inline bool EnvOn(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && value[0] == '1';
+}
 
 } // namespace ScProf
 

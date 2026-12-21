@@ -1,6 +1,7 @@
 #ifndef KYTY_COMMON_PARALLELFOR_H_
 #define KYTY_COMMON_PARALLELFOR_H_
 
+#include <cstdlib>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -11,7 +12,13 @@ namespace Common {
 
 // Half the hardware threads, at least one.
 inline size_t ParallelThreads() {
-	return std::max(1u, std::thread::hardware_concurrency() / 2);
+	// SC: KYTY_ALL_CORES=1 uses every hardware thread instead of half of them.
+	static const bool all = [] {
+		const char* value = std::getenv("KYTY_ALL_CORES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return std::max(1u, all ? std::thread::hardware_concurrency()
+	                        : std::thread::hardware_concurrency() / 2);
 }
 
 // Calls job(i) for every i below count on up to ParallelThreads() threads, the caller included.

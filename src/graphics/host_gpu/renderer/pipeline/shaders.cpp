@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/scProf.h"
 #include "common/common.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
@@ -197,6 +198,18 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+
+namespace {
+// SC: KYTY_FAST_PIPELINES=1 asks the driver for an unoptimised pipeline when the game meets a new
+// effect while playing, so the frame does not stall for ~0.5-2 s. The next start rebuilds it fully
+// optimised from the shader cache, in parallel, while the game loads.
+vk::PipelineCreateFlags ScFastFlag() {
+	static const bool fast = ScProf::EnvOn("KYTY_FAST_PIPELINES");
+	return fast && !ScProf::g_in_warmup ? vk::PipelineCreateFlagBits::eDisableOptimization
+	                                    : vk::PipelineCreateFlags {};
+}
+} // namespace
+
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
@@ -412,6 +425,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
+	pipeline_info.flags |= ScFastFlag();
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
@@ -447,6 +461,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
+	info.flags |= ScFastFlag();
 
 	const auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
