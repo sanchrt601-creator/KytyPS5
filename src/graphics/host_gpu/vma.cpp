@@ -8,6 +8,7 @@
 #endif
 
 #define VMA_IMPLEMENTATION
+#include <atomic>
 #include <vk_mem_alloc.h>
 
 #if defined(__clang__)
@@ -146,6 +147,8 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
+extern std::atomic<uint64_t> g_sc_img_bytes;
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
@@ -164,6 +167,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		return false;
 	}
 
+	{
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		g_sc_img_bytes += info.size;
+	}
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
 	image.extent     = image_info.extent;
@@ -182,6 +190,11 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	{
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		g_sc_img_bytes -= info.size;
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;

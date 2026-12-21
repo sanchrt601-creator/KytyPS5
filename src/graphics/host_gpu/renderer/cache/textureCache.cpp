@@ -2138,7 +2138,10 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+void ScMemoryStatsLog();
+
 void TextureCache::RunGarbageCollector() {
+	ScMemoryStatsLog();
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {

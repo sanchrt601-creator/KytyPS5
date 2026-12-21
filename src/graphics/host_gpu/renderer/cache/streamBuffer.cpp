@@ -6,11 +6,48 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
+
+// SC: memory statistics and optional placement of large guest-memory buffers in system RAM.
+std::atomic<uint64_t> g_sc_buf_device_bytes {0};
+std::atomic<uint64_t> g_sc_buf_host_bytes {0};
+std::atomic<uint64_t> g_sc_img_bytes {0};
+
+static uint64_t ScHostBufferThreshold() {
+	static const uint64_t threshold = [] {
+		const char* value = std::getenv("KYTY_HOST_BUFFERS_MB");
+		if (value == nullptr || value[0] == '\0') {
+			return uint64_t {0};
+		}
+		const auto mb = std::strtoull(value, nullptr, 10);
+		std::printf("SC host buffers: guest-memory buffers of %llu MB or more go to system RAM\n",
+		            static_cast<unsigned long long>(mb));
+		return static_cast<uint64_t>(mb) * 1024ull * 1024ull;
+	}();
+	return threshold;
+}
+
+void ScMemoryStatsLog() {
+	static auto next = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now < next) {
+		return;
+	}
+	next = now + std::chrono::seconds(10);
+	std::printf("SC VRAM: game buffers %.2f GB in VRAM, %.2f GB in system RAM, images %.2f GB\n",
+	            static_cast<double>(g_sc_buf_device_bytes.load()) / 1073741824.0,
+	            static_cast<double>(g_sc_buf_host_bytes.load()) / 1073741824.0,
+	            static_cast<double>(g_sc_img_bytes.load()) / 1073741824.0);
+	std::fflush(stdout);
+}
 
 namespace {
 
@@ -80,9 +117,23 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	vk::Result        result        = vk::Result::eErrorUnknown;
+	const auto        host_threshold = ScHostBufferThreshold();
+	if (usage == MemoryUsage::DeviceLocal && with_bda && host_threshold != 0 &&
+	    size >= host_threshold) {
+		VmaAllocationCreateInfo host_info = allocation_info;
+		host_info.flags                   = 0;
+		host_info.usage                   = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &host_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+	}
+	if (result != vk::Result::eSuccess) {
+		native_buffer = VK_NULL_HANDLE;
+		result        = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
@@ -99,6 +150,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	if (usage == MemoryUsage::DeviceLocal && with_bda) {
+		((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? g_sc_buf_device_bytes
+		                                                         : g_sc_buf_host_bytes) += size;
+	}
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
@@ -106,6 +161,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 }
 
 Buffer::~Buffer() {
+	if (m_buffer != nullptr && m_allocation != nullptr && m_usage == MemoryUsage::DeviceLocal &&
+	    m_device_address != 0) {
+		VkMemoryPropertyFlags properties = 0;
+		vmaGetAllocationMemoryProperties(m_graphics->allocator, m_allocation, &properties);
+		((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? g_sc_buf_device_bytes
+		                                                         : g_sc_buf_host_bytes) -= m_size;
+	}
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
