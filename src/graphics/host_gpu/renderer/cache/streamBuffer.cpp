@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/scProf.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -78,6 +79,23 @@ void ScMemoryStatsLog() {
 			            rows[i].first.first, kinds[rows[i].first.second % 3],
 			            static_cast<double>(rows[i].second.first) / 1073741824.0,
 			            static_cast<long long>(rows[i].second.second));
+		}
+	}
+	{
+		static uint64_t last_ns[ScProf::Count] {};
+		static uint64_t last_calls[ScProf::Count] {};
+		static auto     last_time = now;
+		const double    seconds   = std::max(
+            1e-3, std::chrono::duration<double>(now - last_time).count());
+		last_time = now;
+		for (int i = 0; i < ScProf::Count; i++) {
+			const auto ns    = ScProf::g_ns[i].load();
+			const auto calls = ScProf::g_calls[i].load();
+			std::printf("SC PROF   %-36s %7.1f ms/s  %8.0f calls/s\n", ScProf::g_names[i],
+			            static_cast<double>(ns - last_ns[i]) / 1e6 / seconds,
+			            static_cast<double>(calls - last_calls[i]) / seconds);
+			last_ns[i]    = ns;
+			last_calls[i] = calls;
 		}
 	}
 	std::fflush(stdout);

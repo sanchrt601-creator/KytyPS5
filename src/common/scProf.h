@@ -1,0 +1,42 @@
+#pragma once
+// SC: lightweight per-section timers for the KytyPS5 SC fork. Printed with the SC VRAM log.
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+
+namespace ScProf {
+
+enum Section : int {
+	DrawTotal,
+	DispatchTotal,
+	DrawPrepare,
+	DrawTargets,
+	DrawExecute,
+	Bda,
+	GarbageCollector,
+	Count
+};
+
+inline std::atomic<uint64_t> g_ns[Count] {};
+inline std::atomic<uint64_t> g_calls[Count] {};
+inline const char*           g_names[Count] = {"draws (total)", "dispatches (total)",
+                                               "draw prepare (shaders/descriptors)",
+                                               "draw render targets", "draw execute",
+                                               "BDA memory sync", "garbage collector"};
+
+struct Timer {
+	Section                                        section;
+	std::chrono::steady_clock::time_point          start = std::chrono::steady_clock::now();
+	explicit Timer(Section s): section(s) {}
+	~Timer() {
+		const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                    std::chrono::steady_clock::now() - start)
+		                    .count();
+		g_ns[section].fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+		g_calls[section].fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
+} // namespace ScProf
+
+#define SC_PROF(section) ::ScProf::Timer sc_prof_timer_##__LINE__(::ScProf::section)
