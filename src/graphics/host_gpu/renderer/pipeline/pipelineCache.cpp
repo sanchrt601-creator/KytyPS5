@@ -604,9 +604,9 @@ struct ScAsyncGraphics {
 	std::array<ShaderModule, 4> modules;
 	std::array<bool, 4>         present {};
 	PipelineCache::Pipeline     result;
+	GraphicsPipelineKey         key;
 };
-std::unordered_map<GraphicsPipelineKey, std::shared_ptr<ScAsyncGraphics>, GraphicsPipelineKeyHash>
-    g_sc_async_graphics;
+std::unordered_map<std::size_t, std::shared_ptr<ScAsyncGraphics>> g_sc_async_graphics;
 } // namespace
 
 void PipelineCache::Save() {
@@ -1103,9 +1103,14 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			return found->second;
 		}
 		static Pipeline not_ready;
-		auto [job_iter, created] = g_sc_async_graphics.try_emplace(key);
+		const auto key_hash      = GraphicsPipelineKeyHash {}(key);
+		auto [job_iter, created] = g_sc_async_graphics.try_emplace(key_hash);
+		if (!created && !(job_iter->second->key == key)) {
+			goto sc_sync_graphics; // hash collision with another pending pipeline: build it now.
+		}
 		if (created) {
 			auto job = std::make_shared<ScAsyncGraphics>();
+			job->key = key;
 			for (size_t i = 0; i < stages.size(); i++) {
 				if (stages[i] != nullptr) {
 					job->modules[i] = *stages[i];
@@ -1137,6 +1142,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		CheckpointDriverCache();
 		return ready;
 	}
+sc_sync_graphics:
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
