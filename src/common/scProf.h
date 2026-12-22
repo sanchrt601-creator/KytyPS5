@@ -27,6 +27,9 @@ enum Section : int {
 	HeapChangedFast,
 	HeapChangedScan,
 	HeapRepoint,
+	HeapRetryDcc,
+	HeapRetryHeld,
+	HeapPending,
 	Count
 };
 
@@ -45,7 +48,9 @@ inline const char*           g_names[Count] = {"draws (total)", "dispatches (tot
                                                "  texture heap rebind (per draw/dispatch)",
                                                "    heap changes (SC fast lookup)",
                                                "    heap changes (full scan)",
-                                               "    heap repoint"};
+                                               "    heap repoint", "    heap retry (DCC clears)",
+                                               "    heap retry (held textures)",
+                                               "    heap pending (new textures)"};
 
 struct Timer {
 	Section                                        section;

@@ -327,6 +327,19 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 }
 
 void ImageHeap::Assign(View& view, size_t slot, uint32_t entry) {
+	if (const auto index = entry & ElementMask; index != 0u) {
+		if (m_slot_refs.size() <= index) {
+			m_slot_refs.resize(static_cast<size_t>(index) + 1u);
+		}
+		auto& refs = m_slot_refs[index];
+		if (refs.size() >= 64u) { // Drop slots that no longer select this element.
+			std::erase_if(refs, [&](const auto& ref) {
+				return ref.first == &view && ref.second < view.slots.size() &&
+				       (view.slots[ref.second] & ElementMask) != index;
+			});
+		}
+		refs.emplace_back(&view, static_cast<uint32_t>(slot));
+	}
 	const auto previous = std::exchange(view.slots[slot], entry);
 	Release(previous);
 	if (previous != entry) Widen(view.dirty_begin, view.dirty_end, slot, slot + 1u);
@@ -381,6 +394,9 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	if (state != State::Live) {
+		m_marked.push_back(index);
+	}
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
 		m_index.erase(found);
@@ -449,6 +465,47 @@ bool ImageHeap::ForEachChanged(Fn&& fn) {
 // Moves the slots of every view off marked elements; pending draws keep reading those.
 void ImageHeap::Repoint() {
 	SC_PROF(HeapRepoint);
+	static const bool full_scan = ScProf::EnvOn("KYTY_HEAP_FULLSCAN");
+	if (!full_scan) {
+		// SC: visit only the slots of marked elements. Views are checked against the live ones,
+		// since a stored pointer can outlive its view.
+		std::vector<View*> live;
+		for (const auto& memory: m_memories) {
+			for (const auto& view: memory->views) {
+				live.push_back(view.get());
+			}
+		}
+		std::ranges::sort(live);
+		auto marked = std::exchange(m_marked, {});
+		std::ranges::sort(marked);
+		marked.erase(std::ranges::unique(marked).begin(), marked.end());
+		for (const auto index: marked) {
+			if (index == 0u || index >= m_slot_refs.size() || index >= m_elements.size()) {
+				continue;
+			}
+			const auto state = m_elements[index].state;
+			if (state == State::Live) {
+				continue;
+			}
+			auto refs = std::exchange(m_slot_refs[index], {}); // Intern may grow these lists.
+			for (const auto& [view, slot]: refs) {
+				if (!std::ranges::binary_search(live, view) || slot >= view->slots.size() ||
+				    (view->slots[slot] & ElementMask) != index) {
+					continue;
+				}
+				const auto& element = m_elements[index];
+				if (state == State::Buried) {
+					view->memory.dead[slot] = Hash(element.key.value);
+					Assign(*view, slot, 0u);
+				} else {
+					const auto key = element.key; // Intern may grow m_elements.
+					Assign(*view, slot, Intern(*view, element.kind, key));
+				}
+			}
+		}
+		return;
+	}
+	m_marked.clear();
 	for (const auto& memory: m_memories) {
 		for (const auto& view: memory->views) {
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
@@ -504,6 +561,9 @@ uint32_t ImageHeap::Allocate() {
 	const auto index = m_free.back();
 	m_free.pop_back();
 	m_elements[index] = {};
+	if (index < m_slot_refs.size()) {
+		m_slot_refs[index].clear();
+	}
 	return index;
 }
 
@@ -585,14 +645,19 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return true;
 	};
 	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	{
+		SC_PROF(HeapRetryDcc);
+		std::erase_if(m_dcc, retry);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
 	    m_held_serial != serial) {
 		m_held_serial = serial;
+		SC_PROF(HeapRetryHeld);
 		std::erase_if(m_held, retry);
 	}
 	if (stale) Repoint();
+	SC_PROF(HeapPending);
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
 		auto binding = resolve(m_elements[index]);

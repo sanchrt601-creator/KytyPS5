@@ -140,6 +140,10 @@ private:
 	std::vector<Element>                              m_elements;
 	// SC: element indices by Image::serial, so a change finds its elements without a full scan.
 	std::unordered_map<uint64_t, std::vector<uint32_t>> m_by_serial;
+	// SC: the view slots that selected each element, and the elements marked since the last
+	// repoint, so Repoint visits those slots instead of every probe of every view.
+	std::vector<std::vector<std::pair<View*, uint32_t>>> m_slot_refs;
+	std::vector<uint32_t>                                m_marked;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.
