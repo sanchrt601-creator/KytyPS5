@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <unordered_map>
 #include <deque>
@@ -353,6 +354,7 @@ struct ScPooled {
 	uint64_t      size;
 	uint64_t      stamp;
 	ScPoolKey     key;
+	std::chrono::steady_clock::time_point freed;
 };
 std::mutex                                                                g_sc_pool_mutex;
 std::unordered_map<ScPoolKey, std::vector<ScPooled>, ScPoolKeyHash>      g_sc_pool;
@@ -447,10 +449,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	if (ScPoolLimit() != 0 && dense_info.pNext == nullptr &&
 	    dense_info.initialLayout == vk::ImageLayout::eUndefined) {
 		std::lock_guard lock(g_sc_pool_mutex);
+		// A freed image is only handed out again after a quarantine: the GPU may still read the
+		// old one for a few frames after the guest released it.
+		static const auto quarantine = [] {
+			const char* value = std::getenv("KYTY_IMAGE_POOL_DELAY_MS");
+			return std::chrono::milliseconds(value != nullptr ? std::atoi(value) : 3000);
+		}();
 		const auto bucket = g_sc_pool.find(ScMakeKey(dense_info));
-		if (bucket != g_sc_pool.end() && !bucket->second.empty()) {
-			const auto pooled = bucket->second.back();
-			bucket->second.pop_back();
+		const auto now    = std::chrono::steady_clock::now();
+		if (bucket != g_sc_pool.end() && !bucket->second.empty() &&
+		    now - bucket->second.front().freed >= quarantine) {
+			const auto pooled = bucket->second.front();
+			bucket->second.erase(bucket->second.begin());
 			if (bucket->second.empty()) g_sc_pool.erase(bucket);
 			g_sc_pool_bytes -= pooled.size;
 			g_sc_pool_hits++;
@@ -550,7 +560,8 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		const auto key       = ScMakeKey(key_info);
 		std::lock_guard lock(g_sc_pool_mutex);
 		const auto stamp = ++g_sc_pool_stamp;
-		g_sc_pool[key].push_back({image.image, image.allocation, info.size, stamp, key});
+		g_sc_pool[key].push_back({image.image, image.allocation, info.size, stamp, key,
+		                          std::chrono::steady_clock::now()});
 		g_sc_pool_order.emplace_back(stamp, key);
 		g_sc_pool_bytes += info.size;
 		if (g_sc_pool_order.size() > 262144) {
