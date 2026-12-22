@@ -1,3 +1,4 @@
+#include "common/scProf.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "common/assert.h"
@@ -173,6 +174,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
+	SC_PROF(PendingOps);
 	for (;;) {
 		PendingOperation operation;
 		{

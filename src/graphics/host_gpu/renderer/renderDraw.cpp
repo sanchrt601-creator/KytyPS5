@@ -667,6 +667,7 @@ struct PreparedVertexBuffers {
 
 static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
                                  PreparedVertexBuffers& prepared) {
+	SC_PROF(VertexBuffers);
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
 

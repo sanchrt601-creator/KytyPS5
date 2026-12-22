@@ -15,6 +15,14 @@ enum Section : int {
 	DrawExecute,
 	Bda,
 	GarbageCollector,
+	Bindings,
+	GraphicsBindings,
+	CommitBindings,
+	VertexBuffers,
+	PipelineLookup,
+	PendingOps,
+	TextureUpload,
+	TextureUpdate,
 	Count
 };
 
@@ -23,7 +31,13 @@ inline std::atomic<uint64_t> g_calls[Count] {};
 inline const char*           g_names[Count] = {"draws (total)", "dispatches (total)",
                                                "draw prepare (shaders/descriptors)",
                                                "draw render targets", "draw execute",
-                                               "BDA memory sync", "garbage collector"};
+                                               "BDA memory sync", "garbage collector",
+                                               "  bindings: textures/buffers per stage",
+                                               "  graphics bindings (targets/feedback)",
+                                               "  commit bindings (descriptor writes)",
+                                               "  vertex buffers", "  pipeline lookup",
+                                               "  pending scheduler operations",
+                                               "  texture uploads", "  texture update/sync"};
 
 struct Timer {
 	Section                                        section;
@@ -48,4 +62,6 @@ inline bool EnvOn(const char* name) {
 
 } // namespace ScProf
 
-#define SC_PROF(section) ::ScProf::Timer sc_prof_timer_##__LINE__(::ScProf::section)
+#define SC_PROF_CAT2(a, b) a##b
+#define SC_PROF_CAT(a, b) SC_PROF_CAT2(a, b)
+#define SC_PROF(section) ::ScProf::Timer SC_PROF_CAT(sc_prof_timer_, __LINE__)(::ScProf::section)
