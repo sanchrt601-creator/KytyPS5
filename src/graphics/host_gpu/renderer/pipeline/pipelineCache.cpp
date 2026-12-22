@@ -26,6 +26,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -511,7 +518,91 @@ void PipelineCache::CheckpointDriverCache() {
 	}
 }
 
+
+namespace {
+// SC: KYTY_ASYNC_COMPUTE=1 builds new compute pipelines on worker threads (a quarter of the
+// hardware threads). Until a pipeline is ready, its dispatches are skipped instead of stalling
+// the command processor for the compile.
+class ScPipelinePool {
+public:
+	ScPipelinePool() {
+		const auto count = std::max(2u, std::thread::hardware_concurrency() / 4u);
+		for (uint32_t i = 0; i < count; i++) {
+			m_threads.emplace_back([this] { Run(); });
+		}
+	}
+	~ScPipelinePool() {
+		{
+			std::lock_guard lock(m_mutex);
+			m_stop = true;
+		}
+		m_cv.notify_all();
+		for (auto& thread: m_threads) {
+			thread.join();
+		}
+	}
+	void Post(std::function<void()> job) {
+		{
+			std::lock_guard lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+			m_busy++;
+		}
+		m_cv.notify_one();
+	}
+	void WaitIdle() {
+		std::unique_lock lock(m_mutex);
+		m_idle.wait(lock, [this] { return m_busy == 0; });
+	}
+
+private:
+	void Run() {
+		for (;;) {
+			std::function<void()> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [this] { return m_stop || !m_jobs.empty(); });
+				if (m_jobs.empty()) {
+					return;
+				}
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			job();
+			{
+				std::lock_guard lock(m_mutex);
+				if (--m_busy == 0) {
+					m_idle.notify_all();
+				}
+			}
+		}
+	}
+	std::mutex                        m_mutex;
+	std::condition_variable           m_cv;
+	std::condition_variable           m_idle;
+	std::deque<std::function<void()>> m_jobs;
+	size_t                            m_busy = 0;
+	bool                              m_stop = false;
+	std::vector<std::thread>          m_threads;
+};
+
+ScPipelinePool& ScPool() {
+	static ScPipelinePool pool;
+	return pool;
+}
+
+struct ScAsyncPipeline {
+	std::atomic<bool>       done {false};
+	PipelineCache::Pipeline result;
+};
+
+std::unordered_map<uint64_t, std::shared_ptr<ScAsyncPipeline>> g_sc_async_compute;
+std::atomic<bool>                                              g_sc_pool_used {false};
+} // namespace
+
 void PipelineCache::Save() {
+	if (g_sc_pool_used.load()) {
+		ScPool().WaitIdle(); // SC: async compiles finish before the driver cache is written.
+	}
 	m_store.Finish();
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;
@@ -1024,6 +1115,36 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
 	const auto& module = *input_info.stage.module;
+
+	static const bool async = ScProf::EnvOn("KYTY_ASYNC_COMPUTE");
+	if (async && !ScProf::g_in_warmup) {
+		if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+			return found->second;
+		}
+		static Pipeline not_ready; // Null pipeline: the caller skips the dispatch.
+		auto [job_iter, created] = g_sc_async_compute.try_emplace(module.id);
+		if (created) {
+			auto job          = std::make_shared<ScAsyncPipeline>();
+			job_iter->second  = job;
+			g_sc_pool_used    = true;
+			ScPool().Post([job, copy = module, this] {
+				Common::DebugCounters::ScopedTimer timer(
+				    Common::DebugCounters::Counter::PipelinesCreated,
+				    Common::DebugCounters::Counter::PipelineCreateNs,
+				    Common::DebugCounters::Peak::PipelineCreateNs);
+				CreatePipelineInternal(m_graphics, job->result, copy, m_driver_cache);
+				job->done.store(true, std::memory_order_release);
+			});
+			return not_ready;
+		}
+		if (!job_iter->second->done.load(std::memory_order_acquire)) {
+			return not_ready;
+		}
+		auto& ready = m_compute_pipelines[module.id] = job_iter->second->result;
+		g_sc_async_compute.erase(job_iter);
+		CheckpointDriverCache();
+		return ready;
+	}
 
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
