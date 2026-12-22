@@ -53,13 +53,22 @@ void ScImageStatsAdd(int format, int kind, int64_t bytes) {
 	entry.second += bytes >= 0 ? 1 : -1;
 }
 
-void ScMemoryStatsLog() {
-	static auto next = std::chrono::steady_clock::now();
-	const auto  now  = std::chrono::steady_clock::now();
+void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget) {
+	static auto     next   = std::chrono::steady_clock::now();
+	static auto     since  = std::chrono::steady_clock::now();
+	static uint64_t frames = 0;
+	const auto      now    = std::chrono::steady_clock::now();
+	frames++; // Called once per guest frame (suspend point).
 	if (now < next) {
 		return;
 	}
 	next = now + std::chrono::seconds(10);
+	const double elapsed = std::max(1e-3, std::chrono::duration<double>(now - since).count());
+	std::printf("SC FRAME: %.2f fps, VRAM %.2f / %.2f GB\n", static_cast<double>(frames) / elapsed,
+	            static_cast<double>(vram_used) / 1073741824.0,
+	            static_cast<double>(vram_budget) / 1073741824.0);
+	frames = 0;
+	since  = now;
 	std::printf("SC VRAM: game buffers %.2f GB in VRAM, %.2f GB in system RAM, images %.2f GB\n",
 	            static_cast<double>(g_sc_buf_device_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_buf_host_bytes.load()) / 1073741824.0,

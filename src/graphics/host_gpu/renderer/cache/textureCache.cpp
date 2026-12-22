@@ -2150,12 +2150,13 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
-void ScMemoryStatsLog();
+void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget);
 extern std::atomic<uint64_t> g_sc_pinned_skips;
 extern std::atomic<uint64_t> g_sc_gc_candidates;
 
 void TextureCache::RunGarbageCollector() {
-	ScMemoryStatsLog();
+	ScMemoryStatsLog(m_graphics.CanReportMemoryUsage() ? m_graphics.GetDeviceMemoryUsage() : 0,
+	                 m_graphics.GetTotalMemoryBudget());
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
