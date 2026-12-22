@@ -54,6 +54,8 @@ void ScImageStatsAdd(int format, int kind, int64_t bytes) {
 	entry.second += bytes >= 0 ? 1 : -1;
 }
 
+void ScImagePoolLog();
+
 void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget, VmaAllocator allocator) {
 	static auto     next   = std::chrono::steady_clock::now();
 	static auto     since  = std::chrono::steady_clock::now();
@@ -87,6 +89,7 @@ void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget, VmaAllocator all
 			            static_cast<double>(budgets[heap].usage) / 1073741824.0);
 		}
 	}
+	ScImagePoolLog();
 	std::printf("SC VRAM   other buffers: device %.2f GB, upload %.2f GB, download %.2f GB, stream %.2f GB\n",
 	            static_cast<double>(g_sc_other_buf_bytes[0].load()) / 1073741824.0,
 	            static_cast<double>(g_sc_other_buf_bytes[1].load()) / 1073741824.0,

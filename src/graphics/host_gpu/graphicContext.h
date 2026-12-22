@@ -160,6 +160,7 @@ struct VulkanImage {
 	VmaAllocation                allocation = nullptr;
 	// SC: mip levels below this one have no memory (texture lite); views never sample them.
 	uint32_t                     sc_lite_skip = 0;
+	bool                         sc_poolable  = false;
 };
 
 

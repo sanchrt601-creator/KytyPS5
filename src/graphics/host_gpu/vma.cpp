@@ -23,6 +23,10 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <unordered_map>
+#include <deque>
+#include <mutex>
 #include <vector>
 #include <cinttypes>
 
@@ -317,6 +321,89 @@ static bool ScCreateLiteImage(GraphicContext& graphics, const vk::ImageCreateInf
 	return true;
 }
 
+// SC: image recycling (KYTY_IMAGE_POOL_MB=N). The guest creates and frees thousands of images per
+// minute; on NVIDIA each fresh allocation adds driver-side memory that is not returned (the VMA
+// view stays at ~6 GB while the driver reports 9+ GB). Freed images go to a pool and an identical
+// request takes one back instead of allocating again (same idea as RPCS3 PR #19500).
+namespace {
+struct ScPoolKey {
+	vk::ImageCreateFlags  flags;
+	vk::ImageType         type;
+	vk::Format            format;
+	uint32_t              width, height, depth, levels, layers;
+	vk::SampleCountFlagBits samples;
+	vk::ImageTiling       tiling;
+	vk::ImageUsageFlags   usage;
+	bool operator==(const ScPoolKey&) const = default;
+};
+struct ScPoolKeyHash {
+	size_t operator()(const ScPoolKey& k) const {
+		uint64_t h = 1469598103934665603ull;
+		const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+		mix(static_cast<uint32_t>(k.flags)); mix(static_cast<uint32_t>(k.type));
+		mix(static_cast<uint32_t>(k.format)); mix(k.width); mix(k.height); mix(k.depth);
+		mix(k.levels); mix(k.layers); mix(static_cast<uint32_t>(k.samples));
+		mix(static_cast<uint32_t>(k.tiling)); mix(static_cast<uint32_t>(k.usage));
+		return static_cast<size_t>(h);
+	}
+};
+struct ScPooled {
+	vk::Image     image;
+	VmaAllocation allocation;
+	uint64_t      size;
+	uint64_t      stamp;
+	ScPoolKey     key;
+};
+std::mutex                                                                g_sc_pool_mutex;
+std::unordered_map<ScPoolKey, std::vector<ScPooled>, ScPoolKeyHash>      g_sc_pool;
+std::deque<std::pair<uint64_t, ScPoolKey>>                                g_sc_pool_order;
+uint64_t                                                                  g_sc_pool_bytes = 0;
+uint64_t                                                                  g_sc_pool_stamp = 0;
+std::atomic<uint64_t> g_sc_pool_hits {0};
+std::atomic<uint64_t> g_sc_pool_misses {0};
+
+uint64_t ScPoolLimit() {
+	static const uint64_t limit = [] {
+		const char* value = std::getenv("KYTY_IMAGE_POOL_MB");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1024ull * 1024ull : 0ull;
+	}();
+	return limit;
+}
+
+ScPoolKey ScMakeKey(const vk::ImageCreateInfo& info) {
+	return {info.flags, info.imageType, info.format, info.extent.width, info.extent.height,
+	        info.extent.depth, info.mipLevels, info.arrayLayers, info.samples, info.tiling, info.usage};
+}
+
+// Destroys pooled images, oldest first, until the pool holds at most `keep` bytes.
+void ScPoolTrim(VmaAllocator allocator, uint64_t keep) {
+	while (g_sc_pool_bytes > keep && !g_sc_pool_order.empty()) {
+		const uint64_t  stamp = g_sc_pool_order.front().first;
+		const ScPoolKey key   = g_sc_pool_order.front().second;
+		g_sc_pool_order.pop_front();
+		auto bucket = g_sc_pool.find(key);
+		if (bucket == g_sc_pool.end()) continue;
+		auto& entries = bucket->second;
+		const auto found = std::find_if(entries.begin(), entries.end(),
+		                                [&](const ScPooled& e) { return e.stamp == stamp; });
+		if (found == entries.end()) continue;
+		g_sc_pool_bytes -= found->size;
+		vmaDestroyImage(allocator, found->image, found->allocation);
+		entries.erase(found);
+		if (entries.empty()) g_sc_pool.erase(bucket);
+	}
+}
+} // namespace
+
+void ScImagePoolLog() {
+	if (ScPoolLimit() == 0) return;
+	std::lock_guard lock(g_sc_pool_mutex);
+	std::printf("SC POOL: recycled images %llu / new %llu, pool holds %.2f GB\n",
+	            static_cast<unsigned long long>(g_sc_pool_hits.load()),
+	            static_cast<unsigned long long>(g_sc_pool_misses.load()),
+	            static_cast<double>(g_sc_pool_bytes) / 1073741824.0);
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
@@ -357,10 +444,53 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	auto dense_info = image_info;
 	dense_info.flags &= ~(vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency);
 
+	if (ScPoolLimit() != 0 && dense_info.pNext == nullptr &&
+	    dense_info.initialLayout == vk::ImageLayout::eUndefined) {
+		std::lock_guard lock(g_sc_pool_mutex);
+		const auto bucket = g_sc_pool.find(ScMakeKey(dense_info));
+		if (bucket != g_sc_pool.end() && !bucket->second.empty()) {
+			const auto pooled = bucket->second.back();
+			bucket->second.pop_back();
+			if (bucket->second.empty()) g_sc_pool.erase(bucket);
+			g_sc_pool_bytes -= pooled.size;
+			g_sc_pool_hits++;
+			image.image      = pooled.image;
+			image.allocation = pooled.allocation;
+			g_sc_img_bytes += pooled.size;
+			ScImageStatsAdd(static_cast<int>(dense_info.format), ScImageKind(dense_info.usage),
+			                static_cast<int64_t>(pooled.size));
+			image.format       = dense_info.format;
+			image.image_type   = dense_info.imageType;
+			image.extent       = dense_info.extent;
+			image.layers       = dense_info.arrayLayers;
+			image.mip_levels   = dense_info.mipLevels;
+			image.samples      = static_cast<uint32_t>(dense_info.samples);
+			image.usage        = dense_info.usage;
+			image.flags        = dense_info.flags;
+			image.state        = {.layout = vk::ImageLayout::eUndefined};
+			image.sc_lite_skip = 0;
+			image.sc_poolable  = true;
+			image.subresource_states.clear();
+			return true;
+		}
+		g_sc_pool_misses++;
+	}
+
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
+	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(dense_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (result != vk::Result::eSuccess && ScPoolLimit() != 0) {
+		{
+			std::lock_guard lock(g_sc_pool_mutex);
+			ScPoolTrim(allocator, 0);
+		}
+		native_image = VK_NULL_HANDLE;
+		image.allocation = nullptr;
+		result = static_cast<vk::Result>(
+		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(dense_info),
+		                   &alloc_info, &native_image, &image.allocation, nullptr));
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
@@ -384,6 +514,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.flags      = dense_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.sc_lite_skip = 0;
+	image.sc_poolable  = dense_info.pNext == nullptr && dense_info.tiling == vk::ImageTiling::eOptimal &&
+	                    dense_info.initialLayout == vk::ImageLayout::eUndefined;
 	image.subresource_states.clear();
 
 	return true;
@@ -400,10 +532,48 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		ScImageStatsAdd(static_cast<int>(image.format), ScImageKind(image.usage),
 		                -static_cast<int64_t>(info.size));
 	}
-	vmaDestroyImage(allocator, image.image, image.allocation);
+	const bool poolable = ScPoolLimit() != 0 && image.sc_poolable && image.sc_lite_skip == 0 &&
+	                      !(image.flags & vk::ImageCreateFlagBits::eSparseBinding);
+	if (poolable) {
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(allocator, image.allocation, &info);
+		vk::ImageCreateInfo key_info {};
+		key_info.flags       = image.flags;
+		key_info.imageType   = image.image_type;
+		key_info.format      = image.format;
+		key_info.extent      = image.extent;
+		key_info.mipLevels   = image.mip_levels;
+		key_info.arrayLayers = image.layers;
+		key_info.samples     = static_cast<vk::SampleCountFlagBits>(image.samples);
+		key_info.tiling      = vk::ImageTiling::eOptimal;
+		key_info.usage       = image.usage;
+		const auto key       = ScMakeKey(key_info);
+		std::lock_guard lock(g_sc_pool_mutex);
+		const auto stamp = ++g_sc_pool_stamp;
+		g_sc_pool[key].push_back({image.image, image.allocation, info.size, stamp, key});
+		g_sc_pool_order.emplace_back(stamp, key);
+		g_sc_pool_bytes += info.size;
+		if (g_sc_pool_order.size() > 262144) {
+			// Drop order entries of images already taken back out of the pool.
+			std::deque<std::pair<uint64_t, ScPoolKey>> live;
+			for (const auto& entry: g_sc_pool_order) {
+				const auto bucket = g_sc_pool.find(entry.second);
+				if (bucket != g_sc_pool.end() &&
+				    std::any_of(bucket->second.begin(), bucket->second.end(),
+				                [&](const ScPooled& e) { return e.stamp == entry.first; })) {
+					live.push_back(entry);
+				}
+			}
+			g_sc_pool_order.swap(live);
+		}
+		ScPoolTrim(allocator, ScPoolLimit());
+	} else {
+		vmaDestroyImage(allocator, image.image, image.allocation);
+	}
 	image.image        = nullptr;
 	image.allocation   = nullptr;
 	image.sc_lite_skip = 0;
+	image.sc_poolable  = false;
 }
 
 } // namespace Libs::Graphics
