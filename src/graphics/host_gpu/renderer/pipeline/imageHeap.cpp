@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/scProf.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -389,6 +390,50 @@ void ImageHeap::Mark(uint32_t index, State state) {
 // Calls fn with each selected element of an image in m_changes, sorted by serial; true if any.
 template <typename Fn>
 bool ImageHeap::ForEachChanged(Fn&& fn) {
+	if (m_changes.empty()) {
+		return false;
+	}
+	// SC: the original loop scans every heap element (tens of thousands in big games) twice per
+	// draw while textures stream in. Look the changed serials up instead, unless many changed.
+	static const bool full_scan = ScProf::EnvOn("KYTY_HEAP_FULLSCAN");
+	if (!full_scan && m_changes.size() * 8u < m_elements.size()) {
+		SC_PROF(HeapChangedFast);
+		if (m_by_serial.size() > m_elements.size() * 4u + 4096u) {
+			m_by_serial.clear(); // Rebuild: drop serials of elements that were reused.
+			for (uint32_t index = 1; index < m_elements.size(); ++index) {
+				if (m_elements[index].image) {
+					m_by_serial[m_elements[index].serial].push_back(index);
+				}
+			}
+		}
+		std::vector<uint32_t> hits;
+		for (const auto& change: m_changes) {
+			const auto it = m_by_serial.find(change.serial);
+			if (it == m_by_serial.end()) {
+				continue;
+			}
+			auto& list = it->second;
+			std::erase_if(list, [&](uint32_t index) {
+				return index == 0 || index >= m_elements.size() ||
+				       m_elements[index].serial != change.serial || !m_elements[index].image;
+			});
+			for (const auto index: list) {
+				if (m_elements[index].refs != 0u) {
+					hits.push_back(index);
+				}
+			}
+			if (list.empty()) {
+				m_by_serial.erase(it);
+			}
+		}
+		std::ranges::sort(hits);
+		hits.erase(std::ranges::unique(hits).begin(), hits.end());
+		for (const auto index: hits) {
+			fn(index);
+		}
+		return !hits.empty();
+	}
+	SC_PROF(HeapChangedScan);
 	bool found = false;
 	for (uint32_t index = 1; !m_changes.empty() && index < m_elements.size(); ++index) {
 		const auto& element = m_elements[index];
@@ -403,6 +448,7 @@ bool ImageHeap::ForEachChanged(Fn&& fn) {
 
 // Moves the slots of every view off marked elements; pending draws keep reading those.
 void ImageHeap::Repoint() {
+	SC_PROF(HeapRepoint);
 	for (const auto& memory: m_memories) {
 		for (const auto& view: memory->views) {
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
@@ -500,6 +546,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 }
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
+	SC_PROF(HeapRebind);
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
 	// A changed image refreshes; one that changed identity needs new elements.
@@ -556,6 +603,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
+			m_by_serial[image.serial].push_back(index);
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);

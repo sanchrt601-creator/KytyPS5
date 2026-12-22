@@ -23,6 +23,10 @@ enum Section : int {
 	PendingOps,
 	TextureUpload,
 	TextureUpdate,
+	HeapRebind,
+	HeapChangedFast,
+	HeapChangedScan,
+	HeapRepoint,
 	Count
 };
 
@@ -37,7 +41,11 @@ inline const char*           g_names[Count] = {"draws (total)", "dispatches (tot
                                                "  commit bindings (descriptor writes)",
                                                "  vertex buffers", "  pipeline lookup",
                                                "  pending scheduler operations",
-                                               "  texture uploads", "  texture update/sync"};
+                                               "  texture uploads", "  texture update/sync",
+                                               "  texture heap rebind (per draw/dispatch)",
+                                               "    heap changes (SC fast lookup)",
+                                               "    heap changes (full scan)",
+                                               "    heap repoint"};
 
 struct Timer {
 	Section                                        section;

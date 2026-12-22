@@ -138,6 +138,8 @@ private:
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<Element>                              m_elements;
+	// SC: element indices by Image::serial, so a change finds its elements without a full scan.
+	std::unordered_map<uint64_t, std::vector<uint32_t>> m_by_serial;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.

@@ -145,6 +145,8 @@ jobs:
           if-no-files-found: error
 
   macos:
+    # SC fork: macOS is not needed (Windows PC) and blocks the queue for a long time.
+    if: ${{ github.repository == 'KytyPS5/KytyPS5' }}
     name: Build KytyPS5 (macOS)
     needs: metadata
     runs-on: macos-15
@@ -301,6 +303,8 @@ jobs:
           if-no-files-found: error
 
   linux:
+    # SC fork: Linux is not needed for this Windows-only build.
+    if: ${{ github.repository == 'KytyPS5/KytyPS5' }}
     name: Build KytyPS5 (Linux)
     needs: metadata
     runs-on: ubuntu-24.04
