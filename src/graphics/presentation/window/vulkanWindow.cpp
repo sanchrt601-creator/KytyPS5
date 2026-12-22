@@ -22,6 +22,7 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <cstdlib>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
@@ -607,6 +608,24 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
+	// SC: KYTY_TEXTURE_LITE=1 keeps the largest mip level of big compressed textures out of video
+	// memory with sparse residency; it needs sparse 2D images on the universal queue.
+	if (const char* lite = std::getenv("KYTY_TEXTURE_LITE"); lite != nullptr && lite[0] == '1') {
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		const bool queue_sparse =
+		    queue_family < family_count &&
+		    static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+		graphics.sc_texture_lite = queue_sparse && supported2.features.sparseBinding == VK_TRUE &&
+		                           supported2.features.sparseResidencyImage2D == VK_TRUE;
+		device_features.sparseBinding          = graphics.sc_texture_lite ? VK_TRUE : VK_FALSE;
+		device_features.sparseResidencyImage2D = graphics.sc_texture_lite ? VK_TRUE : VK_FALSE;
+		LOGF("SC texture lite: %s\n", graphics.sc_texture_lite ? "enabled" : "unsupported");
+		Log::WriteToConsoleAndLog(graphics.sc_texture_lite ? "GPU: SC texture lite enabled.\n"
+		                                                   : "GPU: SC texture lite unsupported.\n");
+	}
 	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;

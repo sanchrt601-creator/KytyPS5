@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <vector>
 #include <cstdint>
 #include <fmt/format.h>
 #include <xxhash.h>
@@ -236,6 +237,17 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	// SC: texture lite levels have no memory; their texels are never uploaded.
+	std::vector<vk::BufferImageCopy> lite_copies;
+	if (backing.sc_lite_skip != 0) {
+		for (const auto& copy: copies) {
+			if (copy.imageSubresource.mipLevel >= backing.sc_lite_skip) lite_copies.push_back(copy);
+		}
+		if (lite_copies.empty()) {
+			return;
+		}
+		copies = lite_copies;
+	}
 	m_scheduler.EndRendering();
 	vk::BufferMemoryBarrier2 buffer_barrier {};
 	buffer_barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
@@ -683,6 +695,28 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.samples       = vulkan_sample_count(info.samples);
+
+	// SC: texture lite (KYTY_TEXTURE_LITE=1) for big mipmapped compressed textures, which the
+	// guest only samples: level 0 stays without memory, see ScCreateLiteImage.
+	if (graphics.sc_texture_lite && info.IsBlock() && info.samples == 1 && !info.IsVolume() &&
+	    info.resources.levels >= 2 && info.extent.width >= 512 && info.extent.height >= 512 &&
+	    create.imageType == vk::ImageType::e2D &&
+	    !(create.usage & (vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage |
+	                      vk::ImageUsageFlagBits::eDepthStencilAttachment))) {
+		uint32_t sparse_count = 0;
+		graphics.physical_device.getSparseImageFormatProperties(
+		    create.format, create.imageType, create.samples, create.usage, create.tiling,
+		    &sparse_count, nullptr);
+		const auto sparse_flags =
+		    create.flags | vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;
+		vk::ImageFormatProperties sparse_properties {};
+		if (sparse_count != 0 &&
+		    graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
+		                                      create.usage, sparse_flags,
+		                                      &sparse_properties) == vk::Result::eSuccess) {
+			create.flags = sparse_flags;
+		}
+	}
 
 	vk::ImageFormatProperties properties {};
 	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,

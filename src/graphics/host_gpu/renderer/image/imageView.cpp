@@ -318,6 +318,12 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		                 static_cast<float>(normalized.min_lod) / 256.0f;
 		usage.pNext    = &min_lod;
 	}
+	// SC: texture lite, sample from the first level that has memory.
+	if (image.sc_lite_skip != 0 && normalized.base_level < image.sc_lite_skip &&
+	    normalized.base_level + normalized.level_count > image.sc_lite_skip) {
+		min_lod.minLod = std::max(min_lod.minLod, static_cast<float>(image.sc_lite_skip));
+		usage.pNext    = &min_lod;
+	}
 	vk::ImageViewCreateInfo create {};
 	create.pNext                           = &usage;
 	create.image                           = image.image;
@@ -351,4 +357,5 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	return view;
 }
 
-} // namespace Libs::Graphics
+} // namespace Libs::Graphics#include <algorithm>
+
