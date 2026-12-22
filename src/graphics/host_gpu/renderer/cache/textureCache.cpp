@@ -225,7 +225,14 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+// SC: why new images are created (KYTY churn diagnosis), printed with the SC VRAM lines.
+std::atomic<uint64_t> g_sc_new_image[8] {};
+enum ScNewReason : int { ScNewLookup, ScNewFormat, ScNewSmaller, ScNewDepthColor, ScNewExpand, ScNewReplace, ScNewStencil, ScNewOther };
+static thread_local int g_sc_new_reason = ScNewOther;
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	g_sc_new_image[g_sc_new_reason].fetch_add(1, std::memory_order_relaxed);
+	g_sc_new_reason = ScNewOther;
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
 	return id;
@@ -698,6 +705,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.metadata     = cached.info.metadata;
 	}
 	info.htile_initial_clear  = false;
+	g_sc_new_reason           = ScNewReplace;
 	const auto replacement_id = InsertImage(info);
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
@@ -939,6 +947,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
+	g_sc_new_reason        = ScNewExpand;
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {
@@ -1284,7 +1293,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		ImageInfo info {};
 		info.data   = stencil;
 		info.extent = depth.info.extent;
-		association = InsertImage(info);
+		g_sc_new_reason = ScNewStencil;
+		association     = InsertImage(info);
 	}
 	auto& record = m_slot_images[association];
 	TouchImage(record);
@@ -1417,11 +1427,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			                         Prospero::RemapTextureFormat(desc.info.guest_format) !=
 			                             desc.info.guest_format;
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
+				g_sc_new_reason = needs_color ? ScNewDepthColor : ScNewFormat;
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
+				g_sc_new_reason = ScNewSmaller;
 				FreeImage(result);
 				result = {};
 			}
+		} else if (!result) {
+			g_sc_new_reason = ScNewLookup;
 		}
 		if (!result) {
 			result         = InsertImage(desc.info);

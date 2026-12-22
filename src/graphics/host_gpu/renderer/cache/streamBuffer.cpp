@@ -55,6 +55,7 @@ void ScImageStatsAdd(int format, int kind, int64_t bytes) {
 }
 
 void ScImagePoolLog();
+extern std::atomic<uint64_t> g_sc_new_image[8];
 
 void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget, VmaAllocator allocator) {
 	static auto     next   = std::chrono::steady_clock::now();
@@ -90,6 +91,15 @@ void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget, VmaAllocator all
 		}
 	}
 	ScImagePoolLog();
+	{
+		uint64_t n[8];
+		for (int i = 0; i < 8; i++) n[i] = g_sc_new_image[i].exchange(0);
+		std::printf("SC CHURN new images (10 s): not cached %llu, other format %llu, too small %llu, "
+		            "depth as color %llu, expanded %llu, replaced %llu, stencil %llu, other %llu\n",
+		            (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2],
+		            (unsigned long long)n[3], (unsigned long long)n[4], (unsigned long long)n[5],
+		            (unsigned long long)n[6], (unsigned long long)n[7]);
+	}
 	std::printf("SC VRAM   other buffers: device %.2f GB, upload %.2f GB, download %.2f GB, stream %.2f GB\n",
 	            static_cast<double>(g_sc_other_buf_bytes[0].load()) / 1073741824.0,
 	            static_cast<double>(g_sc_other_buf_bytes[1].load()) / 1073741824.0,
