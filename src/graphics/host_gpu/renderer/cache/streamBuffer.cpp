@@ -26,6 +26,7 @@ namespace Libs::Graphics {
 std::atomic<uint64_t> g_sc_buf_device_bytes {0};
 std::atomic<uint64_t> g_sc_buf_host_bytes {0};
 std::atomic<uint64_t> g_sc_img_bytes {0};
+std::atomic<uint64_t> g_sc_other_buf_bytes[4] {}; // by MemoryUsage
 std::atomic<uint64_t> g_sc_pinned_skips {0};
 std::atomic<uint64_t> g_sc_gc_candidates {0};
 
@@ -53,7 +54,7 @@ void ScImageStatsAdd(int format, int kind, int64_t bytes) {
 	entry.second += bytes >= 0 ? 1 : -1;
 }
 
-void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget) {
+void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget, VmaAllocator allocator) {
 	static auto     next   = std::chrono::steady_clock::now();
 	static auto     since  = std::chrono::steady_clock::now();
 	static uint64_t frames = 0;
@@ -69,6 +70,28 @@ void ScMemoryStatsLog(uint64_t vram_used, uint64_t vram_budget) {
 	            static_cast<double>(vram_budget) / 1073741824.0);
 	frames = 0;
 	since  = now;
+	if (allocator != nullptr) {
+		// SC: VMA view of each heap: blocks reserved vs bytes actually allocated in them.
+		const VkPhysicalDeviceMemoryProperties* props = nullptr;
+		vmaGetMemoryProperties(allocator, &props);
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+		vmaGetHeapBudgets(allocator, budgets);
+		for (uint32_t heap = 0; props != nullptr && heap < props->memoryHeapCount; heap++) {
+			const auto& st = budgets[heap].statistics;
+			std::printf("SC HEAP %u (%s): reserved blocks %.2f GB in %u blocks, allocated %.2f GB in %u allocations, "
+			            "driver usage %.2f GB\n",
+			            heap,
+			            (props->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "VRAM" : "RAM",
+			            static_cast<double>(st.blockBytes) / 1073741824.0, st.blockCount,
+			            static_cast<double>(st.allocationBytes) / 1073741824.0, st.allocationCount,
+			            static_cast<double>(budgets[heap].usage) / 1073741824.0);
+		}
+	}
+	std::printf("SC VRAM   other buffers: device %.2f GB, upload %.2f GB, download %.2f GB, stream %.2f GB\n",
+	            static_cast<double>(g_sc_other_buf_bytes[0].load()) / 1073741824.0,
+	            static_cast<double>(g_sc_other_buf_bytes[1].load()) / 1073741824.0,
+	            static_cast<double>(g_sc_other_buf_bytes[2].load()) / 1073741824.0,
+	            static_cast<double>(g_sc_other_buf_bytes[3].load()) / 1073741824.0);
 	std::printf("SC VRAM: game buffers %.2f GB in VRAM, %.2f GB in system RAM, images %.2f GB\n",
 	            static_cast<double>(g_sc_buf_device_bytes.load()) / 1073741824.0,
 	            static_cast<double>(g_sc_buf_host_bytes.load()) / 1073741824.0,
@@ -219,6 +242,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	if (usage == MemoryUsage::DeviceLocal && with_bda) {
 		((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? g_sc_buf_device_bytes
 		                                                         : g_sc_buf_host_bytes) += size;
+	} else {
+		g_sc_other_buf_bytes[static_cast<int>(usage) & 3] += size;
 	}
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
@@ -233,6 +258,8 @@ Buffer::~Buffer() {
 		vmaGetAllocationMemoryProperties(m_graphics->allocator, m_allocation, &properties);
 		((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 ? g_sc_buf_device_bytes
 		                                                         : g_sc_buf_host_bytes) -= m_size;
+	} else if (m_buffer != nullptr && m_allocation != nullptr) {
+		g_sc_other_buf_bytes[static_cast<int>(m_usage) & 3] -= m_size;
 	}
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);

@@ -8,6 +8,7 @@
 #endif
 
 #define VMA_IMPLEMENTATION
+#include <cstdlib>
 #include <atomic>
 #include <vk_mem_alloc.h>
 
@@ -164,6 +165,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	{
+		// SC: KYTY_DEDICATED_IMAGES_MB=N gives images of N MB or more their own memory block, so
+		// freeing one returns its memory at once instead of leaving holes in shared blocks.
+		static const uint64_t dedicated_bytes = [] {
+			const char* value = std::getenv("KYTY_DEDICATED_IMAGES_MB");
+			return value != nullptr ? std::strtoull(value, nullptr, 10) * 1024ull * 1024ull : 0ull;
+		}();
+		const auto pixels = static_cast<uint64_t>(image_info.extent.width) * image_info.extent.height *
+		                    image_info.extent.depth * image_info.arrayLayers;
+		if (dedicated_bytes != 0 && pixels * 4u >= dedicated_bytes) {
+			alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+		}
+	}
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	const auto        result       = static_cast<vk::Result>(
