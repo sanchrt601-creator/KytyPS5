@@ -647,7 +647,15 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return true;
 	};
 	// Discovery applies the color metadata clears written since the last draw.
-	{
+	// SC: KYTY_HEAP_DCC_MS=N checks the DCC clear list at most every N ms (a late clear only shows
+	// for a few frames as stale colors; the list was walked again before every draw).
+	static const auto dcc_interval = [] {
+		const char* value = std::getenv("KYTY_HEAP_DCC_MS");
+		return std::chrono::milliseconds(value != nullptr ? std::atoi(value) : 0);
+	}();
+	static auto dcc_next = std::chrono::steady_clock::time_point {};
+	if (const auto dcc_now = std::chrono::steady_clock::now(); dcc_now >= dcc_next) {
+		dcc_next = dcc_now + dcc_interval;
 		SC_PROF(HeapRetryDcc);
 		std::erase_if(m_dcc, retry);
 	}
