@@ -20,6 +20,7 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,6 +31,17 @@
 #include <semaphore>
 #include <thread>
 #include <vector>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* thread, int priority);
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+static inline int ScSetThreadPriority(void* thread, int priority) {
+	return SetThreadPriority(thread, priority);
+}
+static inline void* ScGetCurrentThread() {
+	return GetCurrentThread();
+}
+#endif
 
 namespace Libs::Graphics {
 
@@ -412,6 +424,13 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// SC: KYTY_CP_PRIORITY=1 raises the command processor thread, the frame's critical path.
+	if (const char* value = std::getenv("KYTY_CP_PRIORITY"); value != nullptr && value[0] == '1') {
+		ScSetThreadPriority(ScGetCurrentThread(), 2 /* THREAD_PRIORITY_HIGHEST */);
+		Log::WriteToConsoleAndLog("GPU: SC command processor thread priority raised.\n");
+	}
+#endif
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));

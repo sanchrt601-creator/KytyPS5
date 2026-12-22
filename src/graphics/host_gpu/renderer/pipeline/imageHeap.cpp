@@ -14,6 +14,8 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <chrono>
 #include <bit>
 #include <iterator>
 #include <xxhash.h>
@@ -650,8 +652,17 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		std::erase_if(m_dcc, retry);
 	}
 	// Held elements retry once an image is created, such as a render target of their extent.
+	// SC: KYTY_HEAP_HELD_MS=N retries held textures at most every N ms; with textures streaming
+	// in, a new image appears before almost every draw and the whole held list was resolved again.
+	static const auto held_interval = [] {
+		const char* value = std::getenv("KYTY_HEAP_HELD_MS");
+		return std::chrono::milliseconds(value != nullptr ? std::atoi(value) : 0);
+	}();
+	static auto held_next = std::chrono::steady_clock::time_point {};
+	const auto  held_now  = std::chrono::steady_clock::now();
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial) {
+	    m_held_serial != serial && held_now >= held_next) {
+		held_next = held_now + held_interval;
 		m_held_serial = serial;
 		SC_PROF(HeapRetryHeld);
 		std::erase_if(m_held, retry);

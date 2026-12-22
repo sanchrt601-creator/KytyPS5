@@ -526,7 +526,8 @@ namespace {
 class ScPipelinePool {
 public:
 	ScPipelinePool() {
-		const auto count = std::max(2u, std::thread::hardware_concurrency() / 4u);
+		const auto count = std::max(2u, std::thread::hardware_concurrency() /
+		                                    (ScProf::EnvOn("KYTY_ALL_CORES") ? 2u : 4u));
 		for (uint32_t i = 0; i < count; i++) {
 			m_threads.emplace_back([this] { Run(); });
 		}
@@ -597,6 +598,15 @@ struct ScAsyncPipeline {
 
 std::unordered_map<uint64_t, std::shared_ptr<ScAsyncPipeline>> g_sc_async_compute;
 std::atomic<bool>                                              g_sc_pool_used {false};
+
+struct ScAsyncGraphics {
+	std::atomic<bool>            done {false};
+	std::array<ShaderModule, 4> modules;
+	std::array<bool, 4>         present {};
+	PipelineCache::Pipeline     result;
+};
+std::unordered_map<GraphicsPipelineKey, std::shared_ptr<ScAsyncGraphics>, GraphicsPipelineKeyHash>
+    g_sc_async_graphics;
 } // namespace
 
 void PipelineCache::Save() {
@@ -1083,6 +1093,49 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			    .format  = vs_input_info.resources[attribute].RawFormat(),
 			};
 		}
+	}
+
+	// SC: KYTY_ASYNC_GRAPHICS=1 builds new graphics pipelines on worker threads; the draw is
+	// skipped until the pipeline is ready instead of stalling the command processor.
+	static const bool async_graphics = ScProf::EnvOn("KYTY_ASYNC_GRAPHICS");
+	if (async_graphics && !ScProf::g_in_warmup) {
+		if (const auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
+			return found->second;
+		}
+		static Pipeline not_ready;
+		auto [job_iter, created] = g_sc_async_graphics.try_emplace(key);
+		if (created) {
+			auto job = std::make_shared<ScAsyncGraphics>();
+			for (size_t i = 0; i < stages.size(); i++) {
+				if (stages[i] != nullptr) {
+					job->modules[i] = *stages[i];
+					job->present[i] = true;
+				}
+			}
+			job_iter->second = job;
+			g_sc_pool_used   = true;
+			ScPool().Post([job, key, this] {
+				std::array<const ShaderModule*, 4> copies {};
+				for (size_t i = 0; i < copies.size(); i++) {
+					copies[i] = job->present[i] ? &job->modules[i] : nullptr;
+				}
+				Common::DebugCounters::ScopedTimer timer(
+				    Common::DebugCounters::Counter::PipelinesCreated,
+				    Common::DebugCounters::Counter::PipelineCreateNs,
+				    Common::DebugCounters::Peak::PipelineCreateNs);
+				CreatePipelineInternal(m_graphics, job->result, key, copies, m_driver_cache);
+				job->done.store(true, std::memory_order_release);
+			});
+			return not_ready;
+		}
+		if (!job_iter->second->done.load(std::memory_order_acquire)) {
+			return not_ready;
+		}
+		auto& ready = m_graphics_pipelines[key] = job_iter->second->result;
+		g_sc_async_graphics.erase(job_iter);
+		StorePipeline(key);
+		CheckpointDriverCache();
+		return ready;
 	}
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
